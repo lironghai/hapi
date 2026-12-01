@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "ok": true,
+  "command": "deliver",
+  "type": "architecture",
+  "input": "D:\\project\\node\\hapi\\docs\\research\\assets\\t3code-ai-employees-architecture\\architecture.json",
+  "output": "D:\\project\\node\\hapi\\docs\\research\\assets\\t3code-ai-employees-architecture\\architecture.html",
+  "specification": {
+    "sha256": "d287ad7fd26b6eea8fe431f557c6b14fc2923abc23a251c4ab2047d7a6038501",
+    "bytes": 5664
+  },
+  "artifact": {
+    "sha256": "52f122bcefc684098193f835153cef840972e20c5ade3515e501c5d8161c6ee3",
+    "bytes": 715400
+  },
+  "validation": {
+    "checksPassed": 9,
+    "checkCount": 9,
+    "compositionProfile": "showcase",
+    "compositionStatus": "pass",
+    "errors": 0,
+    "warnings": 0
+  },
+  "diagram_type": "architecture",
+  "browser_evidence": "passed",
+  "browser_receipt": "architecture.visual-check.json",
+  "visual_review": "passed",
+  "visual_review_scope": [
+    "1440x900 light screenshot",
+    "2048x1320 dark screenshot"
+  ],
+  "visual_review_notes": "Inspected actual browser captures for node/label fit, route crossings and masks, light/dark contrast, viewport containment and overall balance. Interaction and export actions were not manually exercised.",
+  "correction_rounds": 1
+}

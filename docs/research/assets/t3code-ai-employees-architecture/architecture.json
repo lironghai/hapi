@@ -1,0 +1,269 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "AI 员工 · 本地执行与项目协调",
+    "locale": "zh-CN",
+    "quality_profile": "showcase",
+    "viewBox": [
+      1390,
+      570
+    ]
+  },
+  "components": [
+    {
+      "id": "feishu-entry",
+      "type": "frontend",
+      "label": "飞书应用机器人",
+      "sublabel": "需求、澄清、状态卡片",
+      "tag": "复用 SDK · 开发业务适配",
+      "pos": [
+        20,
+        190
+      ],
+      "size": [
+        190,
+        96
+      ]
+    },
+    {
+      "id": "project-web",
+      "type": "frontend",
+      "label": "项目 Web",
+      "sublabel": "角色、需求与验收看板",
+      "tag": "后续阶段开发",
+      "pos": [
+        20,
+        390
+      ],
+      "size": [
+        190,
+        96
+      ]
+    },
+    {
+      "id": "project-coordinator",
+      "type": "backend",
+      "label": "项目协调服务",
+      "sublabel": "状态流转、角色路由、验收门禁",
+      "tag": "新开发 · 单进程 API + Worker",
+      "pos": [
+        300,
+        190
+      ],
+      "size": [
+        230,
+        96
+      ]
+    },
+    {
+      "id": "project-state",
+      "type": "database",
+      "label": "SQLite 项目状态",
+      "sublabel": "需求、执行尝试、事件与 Outbox",
+      "tag": "新开发 · 持久化事实",
+      "pos": [
+        300,
+        390
+      ],
+      "size": [
+        230,
+        96
+      ]
+    },
+    {
+      "id": "t3-mcp-adapter",
+      "type": "backend",
+      "label": "T3 MCP 适配模块",
+      "sublabel": "OAuth · 启动、读取、等待",
+      "tag": "协调服务内模块",
+      "pos": [
+        640,
+        190
+      ],
+      "size": [
+        210,
+        96
+      ]
+    },
+    {
+      "id": "product-pc",
+      "type": "backend",
+      "label": "产品电脑 A",
+      "sublabel": "T3 + Claude · 规格与验收标准",
+      "tag": "复用 · 本地执行",
+      "pos": [
+        1030,
+        20
+      ],
+      "size": [
+        280,
+        96
+      ]
+    },
+    {
+      "id": "frontend-pc",
+      "type": "backend",
+      "label": "前端电脑 B",
+      "sublabel": "T3 + Codex · 页面与交互",
+      "tag": "复用 · 本地执行",
+      "pos": [
+        1030,
+        155
+      ],
+      "size": [
+        280,
+        96
+      ]
+    },
+    {
+      "id": "backend-pc",
+      "type": "backend",
+      "label": "后端电脑 C",
+      "sublabel": "T3 + Claude · API 与数据",
+      "tag": "复用 · 本地执行",
+      "pos": [
+        1030,
+        290
+      ],
+      "size": [
+        280,
+        96
+      ]
+    },
+    {
+      "id": "qa-pc",
+      "type": "backend",
+      "label": "测试电脑 D",
+      "sublabel": "T3 + Codex / CI Runner",
+      "tag": "复用 · 本地执行",
+      "pos": [
+        1030,
+        425
+      ],
+      "size": [
+        280,
+        96
+      ]
+    },
+    {
+      "id": "git-host",
+      "type": "external",
+      "label": "Git / PR / 检查记录",
+      "sublabel": "角色分支与候选提交 SHA",
+      "tag": "复用 · GitHub 首版",
+      "pos": [
+        640,
+        425
+      ],
+      "size": [
+        210,
+        96
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "id": "feishu-project",
+      "from": "feishu-entry",
+      "to": "project-coordinator",
+      "label": "需求 / 状态回写",
+      "variant": "emphasis"
+    },
+    {
+      "id": "web-project",
+      "from": "project-web",
+      "to": "project-coordinator",
+      "label": "项目 API",
+      "variant": "dashed"
+    },
+    {
+      "id": "state-write",
+      "from": "project-coordinator",
+      "to": "project-state",
+      "label": "事务 / 恢复",
+      "labelAt": [
+        415,
+        345
+      ]
+    },
+    {
+      "id": "dispatch-mcp",
+      "from": "project-coordinator",
+      "to": "t3-mcp-adapter",
+      "label": "派工 / 对账",
+      "variant": "emphasis"
+    },
+    {
+      "id": "mcp-product",
+      "from": "t3-mcp-adapter",
+      "to": "product-pc",
+      "label": "MCP · 产品"
+    },
+    {
+      "id": "mcp-frontend",
+      "from": "t3-mcp-adapter",
+      "to": "frontend-pc",
+      "label": "MCP · 前端",
+      "variant": "emphasis",
+      "labelAt": [
+        985,
+        220
+      ]
+    },
+    {
+      "id": "mcp-backend",
+      "from": "t3-mcp-adapter",
+      "to": "backend-pc",
+      "label": "MCP · 后端",
+      "labelAt": [
+        985,
+        355
+      ]
+    },
+    {
+      "id": "mcp-qa",
+      "from": "t3-mcp-adapter",
+      "to": "qa-pc",
+      "label": "MCP · 测试",
+      "labelAt": [
+        985,
+        400
+      ]
+    },
+    {
+      "id": "verify-git",
+      "from": "project-coordinator",
+      "to": "git-host",
+      "label": "核对提交 / Checks"
+    },
+    {
+      "id": "qa-checkout",
+      "from": "git-host",
+      "to": "qa-pc",
+      "label": "候选 SHA",
+      "labelAt": [
+        985,
+        500
+      ]
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "执行始终在各电脑",
+      "items": [
+        "每台电脑保留自己的 Agent 账号与工具环境",
+        "协调服务经内网 / VPN 调用各 T3 MCP"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "验收绑定具体提交",
+      "items": [
+        "各开发电脑通过 Git 推送独立角色分支",
+        "本地 Runner 的检查与报告对应同一候选 SHA"
+      ]
+    }
+  ]
+}
