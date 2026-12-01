@@ -6,7 +6,7 @@ import type {
     NotificationHubOptions
 } from './notificationTypes'
 import type { NotificationSendContext } from './notificationSendContext'
-import { extractAssistantMessageText, extractMessageEventType } from './eventParsing'
+import { extractAssistantMessageText, extractMessageEventType, getReplySourceLocalIds } from './eventParsing'
 
 export class NotificationHub {
     private readonly channels: NotificationChannel[]
@@ -137,9 +137,9 @@ export class NotificationHub {
 
             if (this.channels.some((channel) => channel.sendMessage)) {
                 const session = this.getNotifiableSession(event.sessionId)
-                const text = session && extractAssistantMessageText(event)
+                const text = session && extractAssistantMessageText(event, session.metadata?.flavor)
                 if (session && text) {
-                    void this.notifyMessage(session, text)
+                    void this.notifyMessage(session, text, getReplySourceLocalIds(event, session))
                 }
             }
         }
@@ -436,11 +436,11 @@ export class NotificationHub {
         }
     }
 
-    private async notifyMessage(session: Session, text: string): Promise<void> {
+    private async notifyMessage(session: Session, text: string, sourceLocalIds: readonly string[]): Promise<void> {
         for (const channel of this.channels) {
             if (!channel.sendMessage) continue
             try {
-                await channel.sendMessage(session, text)
+                await channel.sendMessage(session, text, sourceLocalIds)
             } catch (error) {
                 console.error('[NotificationHub] Failed to send message notification:', error)
             }

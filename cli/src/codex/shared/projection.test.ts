@@ -29,6 +29,27 @@ describe('shared history projection', () => {
         expect(metadata.conversationHistoryPoints).toEqual({ 'original-A': true });
     });
 
+    it('tags answers with the accepted inputs of their own turn before Hub metadata acknowledgements', async () => {
+        const send = vi.fn();
+        const session = {
+            getMetadata: () => ({}), updateMetadata: vi.fn(), sendUserMessage: vi.fn(), sendAgentMessage: send
+        } as unknown as ApiSessionClient;
+        const projection = new SharedCodexProjection(session, 'thread', async id => id === 'batch'
+            ? [{ id: 'a1', input: [] }, { id: 'a2', input: [] }] : undefined);
+        const user = async (turnId: string, clientId: string) => projection.notification('item/completed', {
+            threadId: 'thread', turnId, item: { id: clientId, type: 'userMessage', clientId, content: [] }
+        });
+        const answer = async (turnId: string) => projection.notification('item/completed', {
+            threadId: 'thread', turnId, item: { id: turnId + '-answer', type: 'agentMessage', phase: 'final_answer', text: 'Answer' }
+        });
+        await user('first', 'batch');
+        await user('first', 'batch');
+        await user('second', 'b1');
+        await answer('second');
+        await answer('first');
+        expect(send.mock.calls.map(([body]) => body.source_local_ids)).toEqual([['b1'], ['a2', 'a1']]);
+    });
+
     it('does not echo or create history points for an unproven batch version', async () => {
         const user = vi.fn(); const update = vi.fn();
         const session = { getMetadata: () => ({}), updateMetadata: update, sendUserMessage: user,
@@ -191,6 +212,7 @@ describe('shared history projection', () => {
         const live = send.mock.calls.slice();
         const bodies = live.map(([body]) => parentThreadId ? body.message : body);
         expect(bodies.map(body => body.message)).toEqual(['Still working.', 'More work.', `Finished.\n${footer}`]);
+        expect(bodies.map(body => body.phase)).toEqual(['commentary', 'partial_answer', 'final_answer']);
         expect(bodies.filter(body => extractNotifySummary(body.message))).toHaveLength(1);
         projection.reset(); send.mockClear();
         await projection.history({ turns: [{ id: 'turn', status: 'completed', items }] });

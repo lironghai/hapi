@@ -8,7 +8,28 @@
  * it will be saved to settings.json for future use
  */
 
-import { getSettingsFile, updateSettings } from './settings'
+import { z } from 'zod'
+import { getSettingsFile, updateSettings, type FeishuGroupBinding } from './settings'
+
+const groupBindingsSchema = z.array(z.object({
+    chatId: z.string().trim().regex(/^oc_[A-Za-z0-9_-]+$/),
+    namespace: z.string().trim().min(1),
+    sessionId: z.string().trim().min(1)
+}).strict())
+
+function parseGroupBindings(value: unknown): FeishuGroupBinding[] {
+    if (value === undefined) return []
+    const parsed = groupBindingsSchema.safeParse(value)
+    if (!parsed.success) {
+        throw new Error('feishuGroupBindings must be an array of { chatId (oc_...), namespace, sessionId }')
+    }
+    const bindings = parsed.data
+    if (new Set(bindings.map(b => b.chatId)).size !== bindings.length ||
+        new Set(bindings.map(b => b.sessionId)).size !== bindings.length) {
+        throw new Error('feishuGroupBindings requires a unique chatId and a unique dedicated sessionId per group')
+    }
+    return bindings
+}
 
 const OLD_SETTINGS_FIELDS = ['webappHost', 'webappPort', 'webappUrl'] as const
 
@@ -34,6 +55,7 @@ export type PushSettingKey = (typeof PUSH_SETTING_KEYS)[number][0]
 export interface ServerSettings {
     telegramBotToken: string | null
     telegramNotification: boolean
+    feishuGroupBindings: FeishuGroupBinding[]
     feishuAppId: string | null
     feishuAppSecret: string | null
     feishuEncryptKey: string | null
@@ -402,6 +424,7 @@ export async function loadServerSettings(dataDir: string): Promise<ServerSetting
                 settings: {
                     telegramBotToken,
                     telegramNotification,
+                    feishuGroupBindings: parseGroupBindings(settings.feishuGroupBindings),
                     feishuAppId,
                     feishuAppSecret,
                     feishuEncryptKey,

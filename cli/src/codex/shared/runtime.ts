@@ -42,6 +42,10 @@ async function freePort(): Promise<number> {
 /** One ordinary CLI execution owns one private engine, with concurrent frontends. */
 export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (ready: RuntimeReady) => void, abortSignal?: AbortSignal): Promise<void> {
     abortSignal?.throwIfAborted();
+    // The socket handshake and native thread startup can both be cold. Honor the
+    // operator's extended runner startup window for these operations only.
+    const configuredStartupMs = Number(process.env.HAPI_RUNNER_WEBHOOK_TIMEOUT_MS);
+    const startupTimeoutMs = Number.isFinite(configuredStartupMs) ? Math.max(20_000, configuredStartupMs) : 20_000;
     const command = resolveSharedCodex();
     const launch = sharedLaunchConfig(options, options.workingDirectory ?? process.cwd());
     const id = randomUUID();
@@ -250,7 +254,7 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
         let nativeSucceeded = false;
         try {
             runtime.pendingCreations = [...runtime.pendingCreations ?? [], root.session.sessionId]; await persist();
-            const response = record(await root.client.request(method, root.config({ ...params, ...(method === 'thread/fork' ? { deferGoalContinuation: true } : {}) })));
+            const response = record(await root.client.request(method, root.config({ ...params, ...(method === 'thread/fork' ? { deferGoalContinuation: true } : {}) }), startupTimeoutMs));
             nativeSucceeded = true;
             await bind(root, response, true, initialOptions, method === 'thread/start');
             return root;
@@ -352,7 +356,7 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
         runtime.serverMarker = server.pid ? getProcessStartMarker(server.pid) ?? undefined : undefined;
         if (!runtime.serverPid || !runtime.serverMarker) throw new Error('Cannot verify app-server generation');
         await persist();
-        const deadline = Date.now() + 20_000;
+        const deadline = Date.now() + startupTimeoutMs;
         for (;;) {
             try { await initializeSharedClient(control); break; }
             catch (error) { if (Date.now() > deadline || stopping) throw error; await new Promise(resolve => setTimeout(resolve, 100)); }
@@ -400,7 +404,7 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
             const params = root.config({ ...launch.threadParams, threadId, excludeTurns: true });
             let response: Record<string, unknown>;
             try {
-                response = record(await root.client.request('thread/resume', params));
+                response = record(await root.client.request('thread/resume', params, startupTimeoutMs));
             } catch (error) {
                 // Reopening a HAPI binding also restores its native archive.
                 // Only retry an explicit archived rejection, never a transport
@@ -408,7 +412,7 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
                 if (!options.existingSessionId || !(error instanceof Error)
                     || !error.message.startsWith(`session ${threadId} is archived.`)) throw error;
                 await root.client.request('thread/unarchive', { threadId });
-                response = record(await root.client.request('thread/resume', params));
+                response = record(await root.client.request('thread/resume', params, startupTimeoutMs));
             }
             await bind(root, response, false, options);
         } else root = await create('thread/start', { ...launch.threadParams, cwd: launch.cwd }, undefined, options);

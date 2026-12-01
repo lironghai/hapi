@@ -51,6 +51,7 @@ export class SharedCodexProjection {
     private readonly generation = new CodexGenerationLedger();
     private readonly emitted = new Set<string>();
     private readonly turns = new Map<string, string>();
+    private readonly inputsByTurn = new Map<string, Set<string>>();
     private readonly turnModels = new Map<string, string>();
     // Unlike transcript emission, title side effects survive reset/replay.
     private readonly pendingTitles = new Map<string, string>();
@@ -63,7 +64,17 @@ export class SharedCodexProjection {
         private readonly parentThreadId?: string, private readonly readSummaryThread?: () => Promise<unknown>,
         private readonly observeItem?: (threadId: string, item: unknown) => void) {
         this.compactionSummaries = new CodexCompactionSummaryLookup(threadId);
-        if (!parentThreadId) for (const [id, turn] of Object.entries(session.getMetadata()?.conversationHistoryTurns ?? {})) this.turns.set(id, turn);
+        if (!parentThreadId) for (const [id, turn] of Object.entries(session.getMetadata()?.conversationHistoryTurns ?? {})) this.recordInput(id, turn);
+    }
+
+    private recordInput(id: string, turnId: string): void {
+        const previous = this.turns.get(id);
+        if (previous === turnId) return;
+        if (previous !== undefined) this.inputsByTurn.get(previous)?.delete(id);
+        this.turns.set(id, turnId);
+        const inputs = this.inputsByTurn.get(turnId) ?? new Set<string>();
+        inputs.add(id);
+        this.inputsByTurn.set(turnId, inputs);
     }
 
     turnFor(id: string): string | undefined { return this.turns.get(id); }
@@ -137,9 +148,13 @@ export class SharedCodexProjection {
         const p = record(params);
         const item = record(p.item);
         const turnId = string(p.turnId) ?? string(record(p.turn).id);
-        const send = (body: Record<string, unknown>, key: string) => this.send({
-            ...body, ...(turnId ? { turn_id: turnId } : {})
-        }, key);
+        const send = (body: Record<string, unknown>, key: string) => {
+            // A fast answer can reach the Hub before the corresponding metadata update.
+            // Snapshot the accepted prompt IDs when projecting the answer, newest first.
+            const reply = !this.parentThreadId && turnId && body.type === 'message'
+                ? { source_local_ids: Array.from(this.inputsByTurn.get(turnId) ?? []).reverse() } : {};
+            this.send({ ...body, ...(turnId ? { turn_id: turnId } : {}), ...reply }, key);
+        };
         const asyncQuestions = asyncQuestionsForItem(this.threadId, item);
         if (asyncQuestions.length) {
             if (method === 'item/completed') {
@@ -165,8 +180,8 @@ export class SharedCodexProjection {
             if (id) {
                 const aliases = await this.committed(id, item.content);
                 for (const member of aliases ?? [{ id, input: item.content }]) {
-                    const firstInTurn = turnId ? [...this.turns].find(([, value]) => value === turnId)?.[0] : undefined;
-                    if (turnId) this.turns.set(member.id, turnId);
+                    const firstInTurn = turnId ? this.inputsByTurn.get(turnId)?.values().next().value : undefined;
+                    if (turnId) this.recordInput(member.id, turnId);
                     const text = inputText(member.input);
                     const replies = asyncQuestionReplies(text);
                     const displayText = replies.length ? replies.map(reply => [reply.question, reply.answer].filter(Boolean).join('\n')).join('\n\n') : text;
@@ -192,8 +207,9 @@ export class SharedCodexProjection {
             if (liveRound) this.observeGenerationEvent(event, receivedAt);
             const callId = string(event.call_id);
             const key = `${turnId ?? 'thread'}:${itemId ?? callId ?? createHash('sha256').update(JSON.stringify(event)).digest('hex')}:${event.type}`;
-            if (event.type === 'agent_message') send({ type: 'message', message: event.message }, key);
-            else if (event.type === 'agent_reasoning') send({ type: 'reasoning', message: event.text }, key);
+            if (event.type === 'agent_message') {
+                send({ type: 'message', message: event.message, ...(typeof item.phase === 'string' ? { phase: item.phase } : {}) }, key);
+            } else if (event.type === 'agent_reasoning') send({ type: 'reasoning', message: event.text }, key);
             else if (event.type === 'exec_command_begin' && callId) {
                 send({ type: 'tool-call', name: 'CodexBash', callId, input: event }, key);
             } else if (event.type === 'exec_command_end' && callId) {

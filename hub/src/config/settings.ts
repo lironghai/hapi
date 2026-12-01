@@ -4,6 +4,12 @@ import { randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { withSettingsFileLock } from '@hapi/protocol/settingsFileLock'
 
+export interface FeishuGroupBinding {
+    chatId: string
+    namespace: string
+    sessionId: string
+}
+
 export interface Settings {
     machineId?: string
     machineIdConfirmedByServer?: boolean
@@ -19,6 +25,7 @@ export interface Settings {
     serverChanSendKey?: string
     serverChanNotification?: boolean
     serverChanBackgroundOnly?: boolean
+    feishuGroupBindings?: FeishuGroupBinding[]
     feishuAppId?: string
     feishuAppSecret?: string
     feishuEncryptKey?: string

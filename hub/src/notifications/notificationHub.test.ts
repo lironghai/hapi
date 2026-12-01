@@ -168,6 +168,36 @@ describe('NotificationHub', () => {
         }
     })
 
+    it('carries only the input IDs from the answering Codex turn to reply channels', () => {
+        const engine = new FakeSyncEngine()
+        const sources: (readonly string[] | undefined)[] = []
+        const channel: NotificationChannel = {
+            sendReady: async () => {}, sendPermissionRequest: async () => {},
+            sendMessage: async (_session, _text, ids) => { sources.push(ids) }
+        }
+        const hub = new NotificationHub(engine as unknown as SyncEngine, [channel])
+        const session = createSession({ metadata: {
+            path: '/project', host: 'test', flavor: 'codex',
+            conversationHistoryTurns: { first: 'a', second: 'b', steer: 'a' }
+        } })
+        engine.setSession(session)
+        const emit = (data: Record<string, unknown>) => engine.emit({
+            type: 'message-received', sessionId: session.id,
+            message: { id: 'answer', seq: 1, localId: null, createdAt: 0,
+                content: { role: 'agent', content: { type: 'codex', data: { type: 'message', message: 'Answer', ...data } } } }
+        })
+        try {
+            emit({ turn_id: 'a' }) // previous wrapper, after a later turn has received an input
+            emit({ turn_id: 'b', source_local_ids: ['newly-accepted', 'second'] })
+            emit({ turn_id: 'a', source_local_ids: [] })
+            emit({ turn_id: 'unrelated' })
+            emit({ input_error: 'image_unavailable', source_local_ids: ['origin'] })
+            expect(sources).toEqual([['steer', 'first'], ['newly-accepted', 'second'], [], [], ['origin']])
+        } finally {
+            hub.stop()
+        }
+    })
+
     it('debounces permission notifications and triggers when request IDs change', async () => {
         const engine = new FakeSyncEngine()
         const channel = new StubChannel()

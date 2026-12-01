@@ -34,7 +34,7 @@ export type ModelErrorSendOutcome = 'delivered' | 'unavailable' | 'failed'
 export type NotificationChannel = {
     sendReady: (session: Session, ctx?: NotificationSendContext) => Promise<void>
     sendPermissionRequest: (session: Session, ctx?: NotificationSendContext) => Promise<void>
-    sendMessage?: (session: Session, text: string) => Promise<void>
+    sendMessage?: (session: Session, text: string, sourceLocalIds?: readonly string[]) => Promise<void>
     sendSessionCompletion?: (session: Session, reason: SessionEndReason) => Promise<void>
     /**
      * Optional. Channels that don't implement it just skip model-error

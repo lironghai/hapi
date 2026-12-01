@@ -1,13 +1,17 @@
+import { createHmac } from 'node:crypto'
 import * as lark from '@larksuiteoapi/node-sdk'
 import { isObject } from '@hapi/protocol'
 import type { Session, SyncEngine } from '../sync/syncEngine'
 import type { Store } from '../store'
+import type { FeishuGroupBinding } from '../config/settings'
 import type { NotificationChannel } from '../notifications/notificationTypes'
 import { composeInputRequestNotification, getFirstPendingRequest, isInputRequestTool } from '../notifications/inputRequest'
 import { getAgentName, getSessionName } from '../notifications/sessionInfo'
 import { parseAccessToken } from '../utils/accessToken'
 import { constantTimeEquals } from '../utils/crypto'
 import { buildPermissionCard } from './cardBuilder'
+import { formatFeishuReply, serializeFeishuPart, type FeishuPart } from './formatReply'
+import { FeishuMediaError, parseFeishuContent, sendFeishuPrompt } from './inboundMedia'
 
 export interface FeishuBotConfig {
     syncEngine: SyncEngine
@@ -17,6 +21,7 @@ export interface FeishuBotConfig {
     baseUrl?: string
     encryptKey?: string | null
     verificationToken?: string | null
+    groupBindings?: readonly FeishuGroupBinding[]
     store: Store
 }
 
@@ -46,14 +51,23 @@ const help = [
 interface MessageEvent {
     app_id?: string
     sender?: { sender_type: string; sender_id?: { open_id?: string } }
-    message?: { chat_type: string; message_type: string; message_id: string; content: string }
+    message?: {
+        chat_type: string
+        chat_id?: string
+        message_type: string
+        message_id: string
+        content: string
+        mentions?: Array<{ key: string; id?: { open_id?: string } }>
+    }
 }
 
 export class FeishuBot implements NotificationChannel {
     private readonly apiClient: lark.Client
     private wsClient: lark.WSClient | null = null
     private readonly currentSessions = new Map<string, string>()
+    private readonly recentlyAcknowledged = new Set<string>()
     private readonly platform: string
+    private botIdentity: Promise<string | null> | undefined
 
     constructor(private readonly config: FeishuBotConfig) {
         // Open IDs are scoped to the Feishu application that issued them.
@@ -103,32 +117,82 @@ export class FeishuBot implements NotificationChannel {
         this.wsClient = null
     }
 
+    private getBotOpenId(): Promise<string | null> {
+        // Feishu mentions identify bots by open_id, which is different from the app_id.
+        this.botIdentity ??= this.apiClient.request<{ code: number; bot?: { open_id?: string } }>({
+            url: '/open-apis/bot/v3/info', method: 'GET'
+        }).then(response => {
+            if (response.code === 0 && response.bot?.open_id) return response.bot.open_id
+            throw new Error('Missing bot identity')
+        }).catch(() => {
+            this.botIdentity = undefined
+            console.warn('[FeishuBot] Could not verify bot identity for group mentions.')
+            return null
+        })
+        return this.botIdentity
+    }
+
     private async handleMessage({ app_id, sender, message }: MessageEvent): Promise<void> {
         if (app_id && app_id !== this.config.appId) return
         const openId = sender?.sender_id?.open_id
-        if (sender?.sender_type !== 'user' || !openId || !message?.message_id ||
-            message.chat_type !== 'p2p' || message.message_type !== 'text') return
-        let content: unknown
+        if (sender?.sender_type !== 'user' || !openId || !message?.message_id) return
+        const group = message.chat_type === 'group'
+        let mentionKeys: string[] = []
+        if (group) {
+            if (!message.chat_id || !message.mentions?.length) return
+            const self = await this.getBotOpenId()
+            if (!self) return
+            mentionKeys = message.mentions.filter(m => m.id?.open_id === self && m.key).map(m => m.key)
+            if (!mentionKeys.length) return
+            mentionKeys.push(self)
+        } else if (message.chat_type !== 'p2p') return
+        let result: string | null
         try {
-            content = JSON.parse(message.content)
-        } catch {
-            return
+            const parsed = parseFeishuContent(message.message_type, message.content, mentionKeys)
+            if (!parsed || (!parsed.text && !parsed.imageKeys.length)) return
+            result = group
+                ? await this.runGroupPrompt(message.chat_id!, parsed.text, message.message_id, parsed.imageKeys)
+                : await this.runCommand(openId, parsed.text, message.message_id, parsed.imageKeys)
+        } catch (error) {
+            if (group && !this.groupByChat(message.chat_id!)) return
+            result = error instanceof FeishuMediaError ? error.message : 'HAPI could not process this request.'
         }
-        if (!isObject(content) || typeof content.text !== 'string') return
-        const text = content.text.trim()
-        if (!text) return
-        const result = await this.runCommand(openId, text, message.message_id).catch(() => 'HAPI could not process this request.')
+        if (result === null) return
         try {
             await this.apiClient.im.message.reply({
                 path: { message_id: message.message_id },
                 data: { msg_type: 'text', content: JSON.stringify({ text: result }) }
             })
         } catch {
-            console.error('[FeishuBot] Failed to reply to private message.')
+            console.error('[FeishuBot] Failed to reply to message.')
         }
     }
 
-    private async runCommand(openId: string, text: string, messageId: string): Promise<string> {
+    private groupByChat(chatId: string): FeishuGroupBinding | undefined {
+        return this.config.groupBindings?.find(binding => binding.chatId === chatId)
+    }
+
+    private groupBySession(session: Session): FeishuGroupBinding | undefined {
+        return this.config.groupBindings?.find(binding => binding.sessionId === session.id && binding.namespace === session.namespace)
+    }
+
+    private async runGroupPrompt(chatId: string, text: string, messageId: string, imageKeys: string[]): Promise<string | null> {
+        if (text.toLowerCase() === '/groupid' && !imageKeys.length) return chatId
+        const binding = this.groupByChat(chatId)
+        if (!binding) return null
+        if (text.startsWith('/') || /^(?:bind|allow|approve|deny|reject)(?:\s|$)/iu.test(text)) {
+            return '请在机器人私聊中使用命令。'
+        }
+        const session = this.config.syncEngine.getSessionByNamespace(binding.sessionId, binding.namespace)
+        if (!session?.active || session.metadata?.flavor !== 'codex') return '项目群绑定的 Codex 会话未在线，请联系管理员在 HAPI 中重新打开。'
+        const localId = this.groupPromptId(session, chatId, messageId)
+        void this.acknowledgePrompt(messageId)
+        await sendFeishuPrompt(this.apiClient, this.config.syncEngine, session.id, messageId, imageKeys,
+            { text, sentFrom: 'feishu', localId }, this.config.store)
+        return null
+    }
+
+    private async runCommand(openId: string, text: string, messageId: string, imageKeys: string[]): Promise<string | null> {
         const [word, ...args] = text.split(/\s+/u)
         const command = word.toLowerCase().replace(/^\//u, '')
         if (command === 'bind') {
@@ -164,19 +228,20 @@ export class FeishuBot implements NotificationChannel {
             return this.answerPermission(session, id, command === 'allow' || command === 'approve')
         }
 
-        const selected = active.find((session) => session.id === this.currentSessions.get(openId))
-        let target = selected ?? (active.length === 1 ? active[0] : undefined)
+        const personal = active.filter(session => !this.groupBySession(session))
+        const selected = personal.find((session) => session.id === this.currentSessions.get(openId))
+        let target = selected ?? (personal.length === 1 ? personal[0] : undefined)
         let prompt = text
         if (command === 'send') {
-            const parts = /^\S+\s+(\S+)\s+([\s\S]+)$/u.exec(text)
-            if (!parts) return 'Usage: /send <session_id> <message>'
-            const matches = active.filter((session) => session.id.startsWith(parts[1]))
+            const parts = /^\S+\s+(\S+)(?:\s+([\s\S]+))?$/u.exec(text)
+            if (!parts || (!parts[2] && !imageKeys.length)) return 'Usage: /send <session_id> <message>'
+            const matches = personal.filter((session) => session.id.startsWith(parts[1]))
             target = matches.find((session) => session.id === parts[1]) ?? (matches.length === 1 ? matches[0] : undefined)
             if (!target) return 'No unique active session matches this ID.'
-            prompt = parts[2]
+            prompt = parts[2] ?? ''
         }
         if (command === 'commands' || command === 'cmds') {
-            target ??= active.reduce<Session | undefined>((latest, session) =>
+            target ??= personal.reduce<Session | undefined>((latest, session) =>
                 !latest || session.updatedAt > latest.updatedAt ? session : latest, undefined)
             if (!target) return 'No active sessions.'
             const response = await engine.listSlashCommands(target.id, target.metadata?.flavor ?? 'claude')
@@ -184,11 +249,33 @@ export class FeishuBot implements NotificationChannel {
             const lines = response.commands.map((item) => `/${item.name}${item.description ? ' — ' + item.description : ''}`).join('\n')
             return [getSessionName(target), target.metadata?.path, lines].filter(Boolean).join('\n')
         }
-        if (!target) return active.length ? chooseSession : 'No active sessions.'
+        if (!target) return personal.length ? chooseSession : 'No active private sessions.'
 
-        await engine.sendMessage(target.id, { text: prompt, sentFrom: 'feishu', localId: `${this.platform}:${messageId}` })
+        const localId = this.promptId(target, openId, messageId)
+        void this.acknowledgePrompt(messageId)
+        await sendFeishuPrompt(this.apiClient, engine, target.id, messageId, imageKeys,
+            { text: prompt, sentFrom: 'feishu', localId }, this.config.store)
         this.currentSessions.set(openId, target.id)
-        return `Message sent to ${getSessionName(target)}.`
+        return null
+    }
+
+    private async acknowledgePrompt(messageId: string): Promise<void> {
+        // Feishu can redeliver message events, including while the first reaction is in flight.
+        if (this.recentlyAcknowledged.has(messageId)) return
+        if (this.recentlyAcknowledged.size >= 1024) {
+            this.recentlyAcknowledged.delete(this.recentlyAcknowledged.values().next().value!)
+        }
+        this.recentlyAcknowledged.add(messageId)
+        try {
+            const result = await this.apiClient.im.messageReaction.create({
+                path: { message_id: messageId },
+                data: { reaction_type: { emoji_type: 'OnIt' } }
+            })
+            if (!result.code) return
+        } catch {
+            // The optional receipt must not reject the prompt or expose SDK diagnostics.
+        }
+        console.warn('[FeishuBot] Could not add receipt reaction. Check im:message.reactions:write_only and connectivity.')
     }
 
     private async handleCardAction(data: unknown) {
@@ -197,6 +284,10 @@ export class FeishuBot implements NotificationChannel {
             !isObject(data.operator) || typeof data.operator.open_id !== 'string' || !data.operator.open_id ||
             !isObject(data.action) || !isObject(data.action.value)) return error('Invalid card action.')
         const { action, requestId, sessionId } = data.action.value
+        const context = isObject(data.context) ? data.context : {}
+        const chatId = context.open_chat_id ?? data.open_chat_id
+        if (context.chat_type === 'group' || data.chat_type === 'group' ||
+            (typeof chatId === 'string' && this.groupByChat(chatId))) return error('请在机器人私聊中审批。')
         if ((action !== 'approve' && action !== 'deny') || typeof requestId !== 'string' || typeof sessionId !== 'string') {
             return error('Invalid card action.')
         }
@@ -225,23 +316,76 @@ export class FeishuBot implements NotificationChannel {
         return 'Permission denied.'
     }
 
-    private async notify(session: Session, msgType: 'text' | 'interactive', content: object): Promise<void> {
-        if (!session.active) return
-        const users = this.config.store.users.getUsersByPlatformAndNamespace(this.platform, session.namespace)
-        for (const user of users) {
-            try {
-                await this.apiClient.im.message.create({
-                    params: { receive_id_type: 'open_id' },
-                    data: { receive_id: user.platformUserId, msg_type: msgType, content: JSON.stringify(content) }
-                })
-            } catch {
-                console.error('[FeishuBot] Failed to deliver notification.')
-            }
+    // Client-supplied local IDs may reach the same transcript. Sign the reply destination
+    // at verified Feishu ingress so a transcript alone cannot choose another private chat.
+    private promptId(session: Session, openId: string, messageId: string): string {
+        const signature = createHmac('sha256', this.config.appSecret)
+            .update(JSON.stringify([this.platform, session.namespace, session.id, openId, messageId]))
+            .digest('base64url')
+        return `${this.platform}:${messageId}:${signature}`
+    }
+
+    private groupPromptId(session: Session, chatId: string, messageId: string): string {
+        const signature = createHmac('sha256', this.config.appSecret)
+            .update(JSON.stringify(['group', this.platform, session.namespace, session.id, chatId, messageId]))
+            .digest('base64url')
+        return `feishu-group:${this.config.appId}:${messageId}:${signature}`
+    }
+
+    private replyParent(session: Session, openId: string, sourceLocalIds: readonly string[]): string | undefined {
+        for (const localId of sourceLocalIds) {
+            const [platform, appId, messageId, signature] = localId.split(':')
+            if (platform !== 'feishu' || appId !== this.config.appId || !messageId || signature?.length !== 43) continue
+            if (constantTimeEquals(localId, this.promptId(session, openId, messageId))) return messageId
+        }
+        return undefined
+    }
+
+    private async deliveryCode(request: Promise<{ code?: number }>): Promise<number> {
+        try {
+            return (await request).code ?? 0
+        } catch (error) {
+            if (!isObject(error) || !isObject(error.response) || !isObject(error.response.data)
+                || typeof error.response.data.code !== 'number' || !error.response.data.code) throw error
+            return error.response.data.code
         }
     }
 
-    async sendReady(session: Session): Promise<void> {
-        await this.notify(session, 'text', { text: [`${getAgentName(session)} is ready`, getSessionName(session), session.metadata?.path].filter(Boolean).join('\n') })
+    private async deliver(parts: FeishuPart[], idType: 'open_id' | 'chat_id', id: string, parentId?: string): Promise<void> {
+        try {
+            const send = async (part: FeishuPart) => {
+                const data = serializeFeishuPart(part)
+                if (parentId) {
+                    const code = await this.deliveryCode(this.apiClient.im.message.reply({ path: { message_id: parentId }, data }))
+                    if (code !== 230011 && code !== 230110 && code !== 99992354) return code
+                    parentId = undefined
+                }
+                return this.deliveryCode(this.apiClient.im.message.create({
+                    params: { receive_id_type: idType }, data: { receive_id: id, ...data }
+                }))
+            }
+            for (const part of parts) {
+                let code = await send(part)
+                if (part.type === 'post' && (code === 230001 || code === 230002)) {
+                    code = await send({ type: 'text', text: part.text })
+                }
+                if (code) throw new Error('Feishu message rejected')
+            }
+        } catch {
+            console.error('[FeishuBot] Failed to deliver notification.')
+        }
+    }
+
+    private async notifyPrivate(session: Session, parts: FeishuPart[], sourceLocalIds: readonly string[] = []): Promise<void> {
+        if (!session.active) return
+        const users = this.config.store.users.getUsersByPlatformAndNamespace(this.platform, session.namespace)
+        for (const user of users) {
+            await this.deliver(parts, 'open_id', user.platformUserId, this.replyParent(session, user.platformUserId, sourceLocalIds))
+        }
+    }
+
+    async sendReady(_session: Session): Promise<void> {
+        // The assistant's reply is sufficient in a private chat.
     }
 
     async sendPermissionRequest(session: Session): Promise<void> {
@@ -249,15 +393,29 @@ export class FeishuBot implements NotificationChannel {
         if (!pending) return
         const input = composeInputRequestNotification(session, pending)
         if (input) {
-            await this.notify(session, 'text', { text: `${input.title}\n${input.body}\nOpen the session in HAPI to answer.` })
+            await this.notifyPrivate(session, [{ type: 'text', text: `${input.title}\n${input.body}\nOpen the session in HAPI to answer.` }])
             return
         }
-        await this.notify(session, 'interactive', buildPermissionCard(session, pending))
+        await this.notifyPrivate(session, [{ type: 'interactive', card: buildPermissionCard(session, pending) }])
     }
 
-    async sendMessage(session: Session, text: string): Promise<void> {
-        const display = text.length > 2000 ? text.slice(0, 2000) + '…' : text
-        const heading = [`${getAgentName(session)} · ${getSessionName(session)}`, session.metadata?.path].filter(Boolean).join('\n')
-        await this.notify(session, 'text', { text: `${heading}\n\n${display}` })
+    async sendMessage(session: Session, text: string, sourceLocalIds: readonly string[] = []): Promise<void> {
+        if (!session.active) return
+        const group = this.groupBySession(session)
+        if (group) {
+            if (session.metadata?.flavor !== 'codex' || !sourceLocalIds.length) return
+            // Only a turn consisting entirely of prompts from this group may publish its answer there.
+            let latestParent: string | undefined
+            for (const localId of sourceLocalIds) {
+                const messageId = localId.split(':')[2]
+                if (!messageId || !constantTimeEquals(localId, this.groupPromptId(session, group.chatId, messageId))) return
+                latestParent ??= messageId
+            }
+            await this.deliver(formatFeishuReply(text), 'chat_id', group.chatId, latestParent)
+            return
+        }
+        // An operator may remove or change a group binding before an answer arrives.
+        if (sourceLocalIds.some(id => id.startsWith('feishu-group:'))) return
+        await this.notifyPrivate(session, formatFeishuReply(text), sourceLocalIds)
     }
 }

@@ -7,6 +7,7 @@ import type { AgentState, Metadata } from '@/api/types';
 import type { SessionBootstrapResult } from '@/agent/sessionFactory';
 import { SharedCodexRoot, latestCompletedForkCutoff, type RootHost } from './root';
 import { codexPlanProposalId } from './plan';
+import { registerUploadHandlers, cleanupUploadDir } from '@/modules/common/handlers/uploads';
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
 import { asyncQuestionsForItem } from './asyncQuestions';
 import { CodexAppServerClient } from '../codexAppServerClient';
@@ -126,6 +127,7 @@ async function fixture(opts?: { hubArchived?: boolean; end?: RootHost['end']; cr
 session, root, native, rpc, send, events, consumed, uncertain, sessionReady,
         ledger: async () => JSON.parse(await readFile(join(directory, 'sid.queue.json'), 'utf8')),
         retry: (id: string) => retryMessage?.(id),
+        submitRaw: (message: Parameters<NonNullable<typeof userMessage>>[0], id: string) => userMessage?.(message, id),
         submit: (text: string, id: string) => userMessage?.({ role: 'user', content: { type: 'text', text } }, id), metadata: () => metadata, state: () => state, updateState,
         drain: () => (root as unknown as { notifications: Promise<void> }).notifications,
         reconnect: () => reconnect?.(),
@@ -134,6 +136,40 @@ session, root, native, rpc, send, events, consumed, uncertain, sessionReady,
         end,
     };
 }
+
+describe('Feishu image input', () => {
+    it('keeps consecutive group questions as individually attributable native submissions', async () => {
+        const f = await fixture();
+        await f.root.activate();
+        for (const id of ['feishu-group:q1', 'feishu-group:q2']) {
+            f.submitRaw({ role: 'user', meta: { sentFrom: 'feishu' }, content: { type: 'text', text: 'question' } }, id);
+        }
+        await vi.waitFor(() => expect(f.native.queue.map(item => item.clientUserMessageId)).toEqual(['feishu-group:q1', 'feishu-group:q2']));
+    });
+
+    it('takes verified runner uploads all the way to the native queue as image content', async () => {
+        const f = await fixture();
+        await f.root.activate();
+        const handlers = new Map<string, (payload: unknown) => Promise<{ success: boolean; path: string }>>();
+        registerUploadHandlers({ registerHandler: (name: string, handler: (payload: unknown) => Promise<{ success: boolean; path: string }>) => handlers.set(name, handler) } as never);
+        const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7+5OcAAAAASUVORK5CYII=';
+        try {
+            const upload = await handlers.get(RPC_METHODS.UploadFile)!({ sessionId: 'sid', filename: 'screenshot.png', mimeType: 'image/png', content: png });
+            expect(upload.success).toBe(true);
+            const image = { id: 'image', path: upload.path, mimeType: 'image/png', filename: 'screenshot.png', size: Buffer.from(png, 'base64').length };
+            f.submitRaw({ role: 'user', meta: { sentFrom: 'feishu' }, content: { type: 'text', text: '这个报错是为什么', attachments: [image] } }, 'signed-feishu-prompt');
+            await vi.waitFor(() => expect(f.native.queue[0]).toMatchObject({ clientUserMessageId: 'signed-feishu-prompt', input: [
+                { type: 'text', text: '这个报错是为什么' }, { type: 'image', url: 'data:image/png;base64,' + png }
+            ] }));
+            f.submitRaw({ role: 'user', meta: { sentFrom: 'feishu' }, content: { type: 'text', text: '', attachments: [image] } }, 'image-only');
+            await vi.waitFor(() => expect(f.native.queue[1]?.input).toEqual([{ type: 'image', url: 'data:image/png;base64,' + png }]));
+            f.submitRaw({ role: 'user', meta: { sentFrom: 'feishu' }, content: { type: 'text', text: '', attachments: [{ ...image, path: join(tmpdir(), 'other-session-file.png') }] } }, 'bad-image');
+            await vi.waitFor(() => expect(f.consumed).toHaveBeenCalledWith(['bad-image'], { clearQueuedThinkingGrace: true }));
+            expect(f.send).toHaveBeenCalledWith(expect.objectContaining({ input_error: 'image_unavailable', source_local_ids: ['bad-image'] }), 'image-unavailable:bad-image');
+            expect(f.native.queue).toHaveLength(2);
+        } finally { await cleanupUploadDir('sid'); }
+    });
+});
 
 describe('shared root startup collaboration mode', () => {
     it.each(['default', 'plan'] as const)('keeps the reported %s mode without sending another update', async mode => {

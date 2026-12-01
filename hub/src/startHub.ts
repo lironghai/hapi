@@ -285,6 +285,7 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
             cliApiToken: () => config.cliApiToken,
             appId: config.feishuAppId,
             appSecret: config.feishuAppSecret,
+            groupBindings: config.feishuGroupBindings,
             baseUrl: config.feishuBaseUrl,
             encryptKey: config.feishuEncryptKey,
             verificationToken: config.feishuVerificationToken,

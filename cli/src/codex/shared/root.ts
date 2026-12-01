@@ -13,6 +13,7 @@ import { ImplementCodexPlanRequestSchema, type ImplementCodexPlanResult } from '
 import { CodexAppServerClient, isIndeterminateError } from '../codexAppServerClient';
 import { buildHapiMcpBridge, type HapiMcpBridge } from '../utils/buildHapiMcpBridge';
 import { buildUserInputFromMessage } from '../utils/appServerConfig';
+import { buildFeishuImageInput } from '../utils/feishuImageInput';
 import { resolveCodexPermissionModeConfig } from '../utils/permissionModeConfig';
 import { resolveCodexSlashCommand } from '../utils/slashCommands';
 import { parseReasoningEffortValue } from '../utils/reasoningEffort';
@@ -145,6 +146,20 @@ export class SharedCodexRoot {
                 if (this.host.attached) await this.refresh();
                 if (this.closed || this.stopping) return;
                 const id = localId ?? randomUUID();
+                if (message.meta?.sentFrom === 'feishu' && message.content.attachments?.length) {
+                    let input;
+                    try {
+                        input = await buildFeishuImageInput(message.content.text, message.content.attachments, this.session.sessionId);
+                    } catch {
+                        // The native turn hasn't started: report to this exact Feishu prompt and finish the hub row.
+                        this.session.sendAgentMessage({ type: 'message', message: '无法读取这条消息的图片，请重新发送。', input_error: 'image_unavailable',
+                            source_local_ids: [id] }, `image-unavailable:${id}`);
+                        this.session.emitMessagesConsumed([id], { clearQueuedThinkingGrace: true });
+                        return;
+                    }
+                    await this.queue.enqueue(id, input, this.interrupted);
+                    return;
+                }
                 const text = formatMessageWithAttachments(message.content.text, message.content.attachments);
                 const resolved = text.trim().startsWith('/') ? await this.queue.command(id, () => this.command(text)) : text;
                 if (resolved === null) { this.session.emitMessagesConsumed([id], { clearQueuedThinkingGrace: true }); return; }
@@ -161,8 +176,9 @@ export class SharedCodexRoot {
                     allowedTools: message.meta?.allowedTools ?? null,
                     disallowedTools: message.meta?.disallowedTools ?? null
                 });
+                const groupPrompt = message.meta?.sentFrom === 'feishu' && id.startsWith('feishu-group:');
                 await this.queue.enqueue(id, buildUserInputFromMessage(resolved), this.interrupted,
-                    text.trim().startsWith('/') || message.meta?.isNativeQueuedMessage ? undefined : batchKey);
+                    groupPrompt || text.trim().startsWith('/') || message.meta?.isNativeQueuedMessage ? undefined : batchKey);
             }).catch(error => this.notice(`Message not confirmed: ${error instanceof Error ? error.message : error}. Inspect the queue before retrying.`));
         });
         this.session.onCancelQueuedMessage(async id => { await this.bound; return this.stopping ? 'indeterminate' : this.queue.cancel(id); });

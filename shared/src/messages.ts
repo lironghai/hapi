@@ -388,6 +388,49 @@ function collectJoinedHeadTail(
     return { chunks, truncated: true }
 }
 
+function parseChatMarkdown(source: string) {
+    return fromMarkdown(source, {
+        extensions: [gfm({ singleTilde: false })],
+        mdastExtensions: [gfmFromMarkdown()]
+    })
+}
+
+// Boundaries for independently rendered messages. Keep the source, including inter-block whitespace.
+export function splitMarkdownBlocks(text: string): string[] {
+    const starts = parseChatMarkdown(text).children.slice(1).flatMap(node => node.position?.start.offset ?? [])
+    return [0, ...starts].map((start, i) => text.slice(start, starts[i]))
+}
+
+/** Preserve the reply's Markdown source for plain-text delivery, omitting raw HTML the chat hides. */
+export function extractVisibleReplyMarkdown(text: string): string | null {
+    const source = stripNotifySummaryFooter(text)
+    if (!source.includes('<')) return source.trim() ? source : null
+
+    const parts: string[] = []
+    let offset = 0
+    try {
+        const tree = parseChatMarkdown(source)
+        const visit = (nodes: typeof tree.children): void => {
+            for (const node of nodes) {
+                if (node.type === 'html') {
+                    const start = node.position?.start.offset
+                    const end = node.position?.end.offset
+                    if (start === undefined || end === undefined) throw new Error('Missing Markdown source position')
+                    parts.push(source.slice(offset, start))
+                    offset = end
+                } else if ('children' in node) {
+                    visit(node.children)
+                }
+            }
+        }
+        visit(tree.children)
+    } catch {
+        return null
+    }
+    const visible = parts.length ? (parts.join('') + source.slice(offset)).trimEnd() : source
+    return visible.trim() ? visible : null
+}
+
 function normalizeSearchableMarkdownChunks(chunks: readonly string[]): string | null {
     const markdownBlockTypes = new Set([
         'blockquote',
@@ -437,10 +480,7 @@ function normalizeSearchableMarkdownChunks(chunks: readonly string[]): string | 
             // The chat renders with remark-gfm, so parse the same dialect:
             // without it `~~old~~` keeps its tildes and a search for the
             // displayed phrase cannot match, and table pipes stay in the index.
-            return renderMarkdownNode(fromMarkdown(chunk, {
-                extensions: [gfm({ singleTilde: false })],
-                mdastExtensions: [gfmFromMarkdown()]
-            }))
+            return renderMarkdownNode(parseChatMarkdown(chunk))
         } catch {
             // Keep indexing malformed/incomplete streamed Markdown rather than
             // dropping otherwise visible assistant text.

@@ -83,6 +83,24 @@ describe('loadServerSettings', () => {
         expect(reloaded.settings.feishuEnabled).toBe(false)
     })
 
+    it('loads explicit one-to-one Feishu group bindings from settings', async () => {
+        dir = makeTempDir()
+        expect((await loadServerSettings(dir)).settings.feishuGroupBindings).toEqual([])
+        const bindings = [{ chatId: 'oc_project', namespace: 'default', sessionId: 'session-project' }]
+        writeFileSync(join(dir, 'settings.json'), JSON.stringify({ feishuGroupBindings: bindings }))
+        expect((await loadServerSettings(dir)).settings.feishuGroupBindings).toEqual(bindings)
+    })
+
+    it('rejects malformed or ambiguous Feishu group mappings before connecting', async () => {
+        dir = makeTempDir()
+        const entry = { chatId: 'oc_project', namespace: 'default', sessionId: 'group-session' }
+        for (const value of [null, {}, [{ ...entry, chatId: 'ou_user' }], [{ ...entry, namespace: '' }],
+            [entry, { ...entry, sessionId: 'another-session' }], [entry, { ...entry, chatId: 'oc_another' }]]) {
+            writeFileSync(join(dir, 'settings.json'), JSON.stringify({ feishuGroupBindings: value }))
+            await expect(loadServerSettings(dir)).rejects.toThrow('feishuGroupBindings')
+        }
+    })
+
     it('rejects an invalid notification flag or an unrecognized SDK credential destination', async () => {
         dir = makeTempDir()
         writeFileSync(join(dir, 'settings.json'), JSON.stringify({ feishuNotification: 'false' }))

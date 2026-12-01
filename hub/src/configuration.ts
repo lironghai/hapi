@@ -116,6 +116,8 @@ class Configuration {
     /** Feishu API base URL */
     public readonly feishuBaseUrl: string
 
+    public readonly feishuGroupBindings: ServerSettings['feishuGroupBindings']
+
     /** CLI auth token (shared secret) */
     public cliApiToken: string
 
@@ -192,6 +194,7 @@ class Configuration {
         this.feishuEnabled = serverSettings.feishuEnabled && Boolean(this.feishuAppId && this.feishuAppSecret)
         this.feishuNotification = serverSettings.feishuNotification
         this.feishuBaseUrl = serverSettings.feishuBaseUrl
+        this.feishuGroupBindings = serverSettings.feishuGroupBindings
         this.listenHost = serverSettings.listenHost
         this.listenPort = serverSettings.listenPort
         this.publicUrl = serverSettings.publicUrl

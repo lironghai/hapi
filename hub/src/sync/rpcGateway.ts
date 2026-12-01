@@ -75,8 +75,11 @@ import type { Server } from 'socket.io'
 import type { RpcRegistry } from '../socket/rpcRegistry'
 
 const MODEL_LIST_RPC_TIMEOUT_MS = 120_000
-// Codex can spend 30s awaiting startup after preflight and process creation.
-const CODEX_SPAWN_RPC_TIMEOUT_MS = 60_000
+// Include preflight and process creation in addition to the runner's webhook wait.
+const configuredWebhookMs = Number(process.env.HAPI_RUNNER_WEBHOOK_TIMEOUT_MS)
+const CODEX_SPAWN_RPC_TIMEOUT_MS = Number.isFinite(configuredWebhookMs)
+    ? Math.max(60_000, configuredWebhookMs + 30_000)
+    : 60_000
 const UPLOAD_CHUNK_RPC_TIMEOUT_MS = 60_000
 
 export class RunnerStopRpcError extends Error {
